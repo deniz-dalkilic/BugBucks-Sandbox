@@ -1,10 +1,13 @@
 using BugBucks.Shared.Logging.Interfaces;
+using Google.Apis.Auth;
 using IdentityService.Api.Models;
 using IdentityService.Application.Interfaces;
 using IdentityService.Domain.Models;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace IdentityService.Api.Controllers;
 
@@ -16,16 +19,20 @@ public class AuthController : ControllerBase
     private readonly SignInManager<ApplicationUser> _signInManager;
     private readonly ITokenService _tokenService;
     private readonly UserManager<ApplicationUser> _userManager;
+    private readonly GoogleAuthSettings _googleSettings;
 
     public AuthController(
         UserManager<ApplicationUser> userManager,
         SignInManager<ApplicationUser> signInManager,
         ITokenService tokenService,
-        IAppLogger<AuthController> logger)
+        IAppLogger<AuthController> logger,
+        IOptions<GoogleAuthSettings> googleSettings)
     {
         _userManager = userManager;
         _signInManager = signInManager;
         _tokenService = tokenService;
+        _logger = logger;
+        _googleSettings = googleSettings.Value;
     }
 
     [HttpPost("register")]
@@ -74,6 +81,79 @@ public class AuthController : ControllerBase
         // Retrieve user roles from UserManager
         var roles = await _userManager.GetRolesAsync(user);
         var token = await _tokenService.GenerateTokenAsync(user, roles);
+        return Ok(new { token });
+    }
+
+    [HttpPost("google")]
+    public async Task<IActionResult> GoogleLogin([FromBody] GoogleLoginRequest request)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.IdToken))
+            return BadRequest("Google id token is required.");
+
+        if (string.IsNullOrWhiteSpace(_googleSettings.ClientId))
+        {
+            _logger.LogError(new InvalidOperationException("Missing Google ClientId."),
+                "Google authentication is not configured correctly.");
+            return StatusCode(StatusCodes.Status500InternalServerError,
+                "Google authentication is not configured.");
+        }
+
+        GoogleJsonWebSignature.Payload payload;
+
+        try
+        {
+            var validationSettings = new GoogleJsonWebSignature.ValidationSettings
+            {
+                Audience = new[] { _googleSettings.ClientId }
+            };
+
+            payload = await GoogleJsonWebSignature.ValidateAsync(request.IdToken, validationSettings);
+        }
+        catch (InvalidJwtException ex)
+        {
+            _logger.LogWarning("Google token validation failed: {Message}", ex.Message);
+            return Unauthorized("Invalid Google token.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Unexpected error validating Google token.");
+            return StatusCode(StatusCodes.Status500InternalServerError, "Unable to verify Google token.");
+        }
+
+        if (payload == null || string.IsNullOrWhiteSpace(payload.Email))
+            return BadRequest("Google token does not contain a valid email address.");
+
+        var user = await _userManager.FindByEmailAsync(payload.Email);
+
+        if (user == null)
+        {
+            user = new ApplicationUser
+            {
+                UserName = payload.Email,
+                Email = payload.Email,
+                EmailConfirmed = payload.EmailVerified,
+                FullName = payload.Name ?? payload.Email,
+                ExternalId = Guid.NewGuid(),
+                CreatedDate = DateTime.UtcNow,
+                UpdatedDate = DateTime.UtcNow,
+                DateOfBirth = DateTime.UtcNow
+            };
+
+            var createResult = await _userManager.CreateAsync(user);
+            if (!createResult.Succeeded) return BadRequest(createResult.Errors);
+
+            await _userManager.AddToRoleAsync(user, "User");
+        }
+        else if (payload.EmailVerified && !user.EmailConfirmed)
+        {
+            user.EmailConfirmed = true;
+            user.UpdatedDate = DateTime.UtcNow;
+            await _userManager.UpdateAsync(user);
+        }
+
+        var roles = await _userManager.GetRolesAsync(user);
+        var token = await _tokenService.GenerateTokenAsync(user, roles);
+
         return Ok(new { token });
     }
 
